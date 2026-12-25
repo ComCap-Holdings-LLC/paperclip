@@ -62,17 +62,27 @@ export function createAutomaticDispatchGate(opts: {
     }
     if (agent.status !== "error") return { dispatch: true };
 
-    const at = now();
     const state = errorBackoff.get(agent.id);
-    if (state && at < state.nextAllowedAt) {
+    if (state && now() < state.nextAllowedAt) {
       return { dispatch: false, reason: "agent_error_backoff", retryAt: new Date(state.nextAllowedAt) };
     }
-    const delayMs = state ? Math.min(state.delayMs * 2, maxBackoffMs) : baseBackoffMs;
-    errorBackoff.set(agent.id, { nextAllowedAt: at + delayMs, delayMs });
     return { dispatch: true };
   }
 
-  return { evaluate };
+  /**
+   * Starts (or doubles) the error backoff window. Call it only after a wake
+   * was actually queued for the agent: a candidate whose wake is skipped (for
+   * example dependency-blocked) must not consume the window, or the agent's
+   * runnable issues would be starved behind it.
+   */
+  function recordDispatched(agent: Pick<AgentRow, "id" | "status"> | null | undefined): void {
+    if (!agent || agent.status !== "error") return;
+    const state = errorBackoff.get(agent.id);
+    const delayMs = state ? Math.min(state.delayMs * 2, maxBackoffMs) : baseBackoffMs;
+    errorBackoff.set(agent.id, { nextAllowedAt: now() + delayMs, delayMs });
+  }
+
+  return { evaluate, recordDispatched };
 }
 
 export type AutomaticDispatchGate = ReturnType<typeof createAutomaticDispatchGate>;

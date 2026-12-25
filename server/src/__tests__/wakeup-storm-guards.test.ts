@@ -252,8 +252,9 @@ describeEmbeddedPostgres("wakeup storm guards", () => {
   });
 
   describe("fix 2: the stranded-issue dispatcher gates wakes per agent", () => {
-    function createRecovery(now: () => number) {
-      const enqueueWakeup = vi.fn(async () => null);
+    function createRecovery(now: () => number, queued: () => unknown = () => ({ id: randomUUID() })) {
+      // A non-null result means the wake was queued (heartbeat returns the run row).
+      const enqueueWakeup = vi.fn(async () => queued() as never);
       const recovery = recoveryService(db, {
         enqueueWakeup,
         dispatchGate: createAutomaticDispatchGate({ now }),
@@ -309,6 +310,30 @@ describeEmbeddedPostgres("wakeup storm guards", () => {
       await db.update(agents).set({ status: "idle" }).where(eq(agents.id, agentId));
       await recovery.reconcileStrandedAssignedIssues();
       expect(enqueueWakeup).toHaveBeenCalledTimes(5);
+    });
+  });
+
+  describe("fix 2b: a skipped wake does not consume an error agent's backoff", () => {
+    it("keeps trying the agent's other issues until one wake is actually queued", async () => {
+      const companyId = await seedCompany();
+      const agentId = await seedAgent(companyId, { status: "error" });
+      for (let i = 0; i < 3; i += 1) await seedTodoIssue(companyId, agentId);
+      const clock = Date.now();
+      let calls = 0;
+      // First candidate is skipped (e.g. dependency-blocked -> null); the second is queued.
+      const enqueueWakeup = vi.fn(async () => {
+        calls += 1;
+        return (calls === 1 ? null : { id: randomUUID() }) as never;
+      });
+      const recovery = recoveryService(db, {
+        enqueueWakeup,
+        dispatchGate: createAutomaticDispatchGate({ now: () => clock }),
+      });
+
+      await recovery.reconcileStrandedAssignedIssues();
+      // The skipped first wake left the window open, so a second issue was dispatched,
+      // and that queued wake closed the window for the third.
+      expect(enqueueWakeup).toHaveBeenCalledTimes(2);
     });
   });
 

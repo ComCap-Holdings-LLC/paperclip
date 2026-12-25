@@ -6,6 +6,7 @@ import postgres from "postgres";
 import {
   MIGRATION_NO_TRANSACTION_MARKER,
   applyPendingMigrations,
+  assertConcurrentIndexesValid,
   inspectMigrations,
   migrationRequiresNoTransaction,
 } from "./client.js";
@@ -123,5 +124,26 @@ d("wakeup storm index migration (0222)", () => {
     for (const statement of (await readMigration(INDEX_MIGRATION)).split("--> statement-breakpoint")) {
       if (statement.trim()) await sql.unsafe(statement);
     }
+  }, 240_000);
+  it("refuses to journal a CONCURRENTLY migration whose index is INVALID or missing", async () => {
+    const dbh = await startEmbeddedPostgresTestDatabase("wakeup-storm-idx-assert-");
+    cleanups.push(() => dbh.cleanup());
+    const sql = postgres(dbh.connectionString, { max: 1, onnotice: () => {} });
+    cleanups.push(async () => { await sql.end(); });
+    const content = await readMigration(INDEX_MIGRATION);
+
+    // All three indexes valid after a normal migrate: passes.
+    await expect(assertConcurrentIndexesValid(sql, content)).resolves.toBeUndefined();
+
+    // An INVALID index left by a failed build in another backend (not building): throws.
+    await sql.unsafe(`
+      UPDATE pg_index SET indisvalid = false
+       WHERE indexrelid = 'public.cost_events_company_issue_idx'::regclass
+    `);
+    await expect(assertConcurrentIndexesValid(sql, content, { timeoutMs: 1000, pollMs: 50 })).rejects.toThrow(/INVALID/);
+
+    // A missing index: throws.
+    await sql.unsafe('DROP INDEX "cost_events_company_issue_idx"');
+    await expect(assertConcurrentIndexesValid(sql, content, { timeoutMs: 1000, pollMs: 50 })).rejects.toThrow(/missing/);
   }, 240_000);
 });

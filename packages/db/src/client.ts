@@ -72,6 +72,45 @@ async function dropInvalidIndexBeforeConcurrentBuild(sql: SqlExecutor, statement
   }
 }
 
+/**
+ * After a no-transaction migration ran, every index it builds CONCURRENTLY must
+ * exist and be VALID before the migration is journaled. `IF NOT EXISTS` also
+ * succeeds on an index that another migrator is still building, or on one
+ * whose build failed in another backend; journaling then would record a
+ * missing index as applied. Wait for an in-progress build to finish and fail
+ * the migration (so the next start retries it) if the index is not valid.
+ */
+export async function assertConcurrentIndexesValid(
+  sql: SqlExecutor,
+  migrationContent: string,
+  opts: { timeoutMs?: number; pollMs?: number } = {},
+): Promise<void> {
+  const timeoutMs = opts.timeoutMs ?? 60 * 60 * 1000;
+  const pollMs = opts.pollMs ?? 2000;
+  for (const statement of splitMigrationStatements(migrationContent)) {
+    const match = CONCURRENT_INDEX_NAME_PATTERN.exec(statement);
+    const indexName = match?.[1] ?? match?.[2];
+    if (!indexName) continue;
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const rows = await sql.unsafe<{ valid: boolean; building: boolean }[]>(
+        `SELECT i.indisvalid AS valid,
+                EXISTS (SELECT 1 FROM pg_stat_progress_create_index p WHERE p.index_relid = c.oid) AS building
+           FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           JOIN pg_index i ON i.indexrelid = c.oid
+          WHERE n.nspname = 'public' AND c.relname = ${quoteLiteral(indexName)}`,
+      );
+      const row = rows[0];
+      if (row?.valid) break;
+      if (!row) throw new Error(`Concurrent index ${indexName} is missing after its migration ran`);
+      if (!row.building) throw new Error(`Concurrent index ${indexName} is INVALID after its migration ran; it will be rebuilt on the next start`);
+      if (Date.now() >= deadline) throw new Error(`Timed out waiting for another backend to finish building ${indexName}`);
+      await new Promise((resolve) => setTimeout(resolve, pollMs));
+    }
+  }
+}
+
 async function journalHasNoTransactionMigrations(): Promise<boolean> {
   for (const migrationFile of await listJournalMigrationFiles()) {
     if (migrationRequiresNoTransaction(await readMigrationFileContent(migrationFile))) return true;
@@ -394,6 +433,7 @@ async function applyPendingMigrationsManually(
           await dropInvalidIndexBeforeConcurrentBuild(sql, statement);
           await sql.unsafe(statement);
         }
+        await assertConcurrentIndexesValid(sql, migrationContent);
         await recordMigrationHistoryEntry(
           sql,
           qualifiedTable,

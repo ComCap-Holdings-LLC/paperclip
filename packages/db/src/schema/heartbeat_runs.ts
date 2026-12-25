@@ -116,6 +116,9 @@ export const heartbeatRuns = pgTable(
       sql`(${table.contextSnapshot} ->> 'taskKey')`,
       table.createdAt.desc(),
     ),
+    // Serves the agent_wakeup_requests FK check: without it every delete of a
+    // wakeup row seq-scans heartbeat_runs.
+    wakeupRequestIdx: index("heartbeat_runs_wakeup_request_id_idx").on(table.wakeupRequestId),
     externalExecutorRunKeyUq: uniqueIndex("heartbeat_runs_external_executor_run_key_uq")
       .on(table.companyId, table.externalExecutorRunKey)
       .where(sql`${table.externalExecutorRunKey} is not null`),

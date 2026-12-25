@@ -27,6 +27,72 @@ function quoteLiteral(value: string): string {
   return `'${value.replaceAll("'", "''")}'`;
 }
 
+/**
+ * A migration file whose first non-empty line is this marker runs outside a
+ * transaction, one statement at a time. Use it only for statements Postgres
+ * refuses inside a transaction block (`CREATE INDEX CONCURRENTLY`). Every
+ * statement in such a file must be idempotent (`IF NOT EXISTS`), because a
+ * crash between two statements leaves the earlier ones applied and the
+ * migration unrecorded, and the next start re-runs the whole file.
+ */
+export const MIGRATION_NO_TRANSACTION_MARKER = "-- paperclip:migration-no-transaction";
+
+export function migrationRequiresNoTransaction(content: string): boolean {
+  const firstLine = content
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  return firstLine === MIGRATION_NO_TRANSACTION_MARKER;
+}
+
+const CONCURRENT_INDEX_NAME_PATTERN =
+  /\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+IF\s+NOT\s+EXISTS\s+(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))/i;
+
+/**
+ * A failed or interrupted `CREATE INDEX CONCURRENTLY` leaves an INVALID index
+ * behind. `IF NOT EXISTS` would then skip it forever, so drop an invalid index
+ * of the same name before the build is retried. An index that another backend
+ * is still building is also INVALID; it is left alone (the CREATE below then
+ * no-ops on it) so two concurrent migrators do not undo each other's build.
+ */
+async function dropInvalidIndexBeforeConcurrentBuild(sql: SqlExecutor, statement: string): Promise<void> {
+  const match = CONCURRENT_INDEX_NAME_PATTERN.exec(statement);
+  const indexName = match?.[1] ?? match?.[2];
+  if (!indexName) return;
+  const rows = await sql.unsafe<{ invalid: boolean }[]>(
+    `SELECT NOT i.indisvalid AS invalid
+       FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       JOIN pg_index i ON i.indexrelid = c.oid
+      WHERE n.nspname = 'public' AND c.relname = ${quoteLiteral(indexName)}
+        AND NOT EXISTS (SELECT 1 FROM pg_stat_progress_create_index p WHERE p.index_relid = c.oid)`,
+  );
+  if (rows[0]?.invalid) {
+    await sql.unsafe(`DROP INDEX CONCURRENTLY IF EXISTS ${quoteIdentifier(indexName)}`);
+  }
+}
+
+async function journalHasNoTransactionMigrations(): Promise<boolean> {
+  for (const migrationFile of await listJournalMigrationFiles()) {
+    if (migrationRequiresNoTransaction(await readMigrationFileContent(migrationFile))) return true;
+  }
+  return false;
+}
+
+/**
+ * Bootstraps an empty database. drizzle's migrator runs the whole chain in
+ * one transaction, which cannot hold a no-transaction migration, so once the
+ * journal has one the chain is applied file by file instead.
+ */
+async function migrateEmptyDatabase(url: string, sql: ReturnType<typeof postgres>): Promise<void> {
+  if (await journalHasNoTransactionMigrations()) {
+    await applyPendingMigrationsManually(url, await listJournalMigrationFiles());
+    return;
+  }
+  const db = drizzlePg(sql);
+  await migratePg(db, { migrationsFolder: MIGRATIONS_FOLDER });
+}
+
 function splitMigrationStatements(content: string): string[] {
   return content
     .split("--> statement-breakpoint")
@@ -322,6 +388,22 @@ async function applyPendingMigrationsManually(
         hash,
       );
       if (existingEntry) continue;
+
+      if (migrationRequiresNoTransaction(migrationContent)) {
+        for (const statement of splitMigrationStatements(migrationContent)) {
+          await dropInvalidIndexBeforeConcurrentBuild(sql, statement);
+          await sql.unsafe(statement);
+        }
+        await recordMigrationHistoryEntry(
+          sql,
+          qualifiedTable,
+          columnNames,
+          migrationFile,
+          hash,
+          folderMillisByFileName.get(migrationFile) ?? Date.now(),
+        );
+        continue;
+      }
 
       await runInTransaction(sql, async () => {
         for (const statement of splitMigrationStatements(migrationContent)) {
@@ -728,8 +810,7 @@ export async function applyPendingMigrations(url: string): Promise<void> {
   if (initialState.reason === "no-migration-journal-empty-db") {
     const sql = createUtilitySql(url);
     try {
-      const db = drizzlePg(sql);
-      await migratePg(db, { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateEmptyDatabase(url, sql);
     } finally {
       await sql.end();
     }
@@ -809,8 +890,7 @@ export async function migratePostgresIfEmpty(url: string): Promise<MigrationBoot
       return { migrated: false, reason: "not-empty-no-migration-journal", tableCount };
     }
 
-    const db = drizzlePg(sql);
-    await migratePg(db, { migrationsFolder: MIGRATIONS_FOLDER });
+    await migrateEmptyDatabase(url, sql);
 
     return { migrated: true, reason: "migrated-empty-db", tableCount: 0 };
   } finally {

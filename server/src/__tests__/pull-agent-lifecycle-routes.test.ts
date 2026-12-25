@@ -531,9 +531,15 @@ describeEmbeddedPostgres("pull agent lifecycle routes", () => {
     const runs = await ctx.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns);
     expect(runs).toEqual([]);
     const skipped = await ctx.db
-      .select({ reason: agentWakeupRequests.reason, status: agentWakeupRequests.status })
+      .select({
+        reason: agentWakeupRequests.reason,
+        status: agentWakeupRequests.status,
+        coalescedCount: agentWakeupRequests.coalescedCount,
+      })
       .from(agentWakeupRequests);
-    expect(skipped.length).toBeGreaterThanOrEqual(2);
+    // Repeat pull_dispatch_disabled skips coalesce into one row per window;
+    // both wakes are still counted.
+    expect(skipped.reduce((total, row) => total + 1 + row.coalescedCount, 0)).toBeGreaterThanOrEqual(2);
     expect(skipped.every((row) => row.status === "skipped")).toBe(true);
     expect(skipped.every((row) => row.reason === "heartbeat.pull_dispatch_disabled")).toBe(true);
   });

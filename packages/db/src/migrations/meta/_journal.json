@@ -1541,6 +1541,20 @@
       "when": 1788779921379,
       "tag": "0221_curved_baron_strucker",
       "breakpoints": true
+    },
+    {
+      "idx": 222,
+      "version": "7",
+      "when": 1788800000000,
+      "tag": "0222_wakeup_storm_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 223,
+      "version": "7",
+      "when": 1788800100000,
+      "tag": "0223_watchdog_authority_uuid_lookup",
+      "breakpoints": true
     }
   ]
 }

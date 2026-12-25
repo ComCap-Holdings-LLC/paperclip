@@ -52,6 +52,7 @@ import {
   findExistingIssueBlockersResolvedWakeForAnyKey,
 } from "../issue-dependency-wakeups.js";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
+import { sharedAutomaticDispatchGate, type AutomaticDispatchGate } from "./automatic-dispatch-gate.js";
 import { getRunLogStore } from "../run-log-store.js";
 import {
   DEFAULT_MAX_SUCCESSFUL_RUN_HANDOFF_ATTEMPTS,
@@ -762,7 +763,11 @@ function buildLivenessOriginalIssueComment(finding: IssueLivenessFinding, escala
   ].join("\n");
 }
 
-export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup }) {
+export function recoveryService(
+  db: Db,
+  deps: { enqueueWakeup: RecoveryWakeup; dispatchGate?: AutomaticDispatchGate },
+) {
+  const dispatchGate = deps.dispatchGate ?? sharedAutomaticDispatchGate;
   const issuesSvc = issueService(db);
   const recoveryActionsSvc = issueRecoveryActionService(db);
   const treeControlSvc = issueTreeControlService(db);
@@ -1121,6 +1126,22 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     return Boolean(comment || attachment);
   }
 
+  /**
+   * Gate for the stranded-issue dispatcher. Returns false when the agent
+   * cannot or would not run this wake (not invokable, every wake skipped by
+   * its heartbeat config, or in error and inside its backoff window). The
+   * caller then builds no wakeup, so nothing is written for it.
+   */
+  async function canDispatchAutomaticWake(agentId: string) {
+    const agent = await getAgent(agentId);
+    const invokable = agent ? await isAgentInvokable(agent) : false;
+    const decision = dispatchGate.evaluate(agent, invokable);
+    if (!decision.dispatch) {
+      logger.debug({ agentId, reason: decision.reason, retryAt: decision.retryAt }, "automatic issue dispatch gated");
+    }
+    return decision.dispatch;
+  }
+
   async function enqueueStrandedIssueRecovery(input: {
     issueId: string;
     agentId: string;
@@ -1130,6 +1151,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     retryOfRunId?: string | null;
     extraContext?: Record<string, unknown>;
   }) {
+    if (!(await canDispatchAutomaticWake(input.agentId))) return null;
     const queued = await deps.enqueueWakeup(input.agentId, {
       source: "automation",
       triggerDetail: "system",
@@ -1168,6 +1190,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
   }
 
   async function enqueueInitialAssignedTodoDispatch(issue: typeof issues.$inferSelect, agentId: string) {
+    if (!(await canDispatchAutomaticWake(agentId))) return null;
     return deps.enqueueWakeup(agentId, {
       source: "assignment",
       triggerDetail: "system",

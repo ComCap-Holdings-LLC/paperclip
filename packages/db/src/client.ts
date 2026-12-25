@@ -11,7 +11,10 @@ const DRIZZLE_MIGRATIONS_TABLE = "__drizzle_migrations";
 const MIGRATIONS_JOURNAL_JSON = fileURLToPath(new URL("./migrations/meta/_journal.json", import.meta.url));
 
 function createUtilitySql(url: string) {
-  return postgres(url, { max: 1, onnotice: () => {} });
+  // max_lifetime/idle_timeout off: migrations hold session state (the
+  // no-transaction migration advisory lock) across a long CONCURRENTLY build,
+  // so the single connection must not be rotated mid-run.
+  return postgres(url, { max: 1, max_lifetime: null, idle_timeout: 0, onnotice: () => {} });
 }
 
 function isSafeIdentifier(value: string): boolean {
@@ -136,6 +139,22 @@ export async function acquireNoTransactionMigrationLock(
     if (Date.now() >= deadline) throw new Error("Timed out waiting for another migrator's no-transaction migration");
     await new Promise((resolve) => setTimeout(resolve, pollMs));
   }
+}
+
+/**
+ * Fails if this session no longer holds the no-transaction migration lock
+ * (for example the connection was lost and silently re-opened), so a
+ * migration is never journaled outside the lock.
+ */
+export async function assertHoldsNoTransactionMigrationLock(sql: SqlExecutor): Promise<void> {
+  const rows = await sql.unsafe<{ held: boolean }[]>(
+    `SELECT EXISTS (
+       SELECT 1 FROM pg_locks
+        WHERE locktype = 'advisory' AND granted AND pid = pg_backend_pid()
+          AND ((classid::bigint << 32) | objid::bigint) = ${NO_TRANSACTION_MIGRATION_LOCK_KEY}
+     ) AS held`,
+  );
+  if (!rows[0]?.held) throw new Error("Lost the no-transaction migration lock (session changed); not journaling");
 }
 
 async function journalHasNoTransactionMigrations(): Promise<boolean> {
@@ -476,6 +495,7 @@ async function applyPendingMigrationsManually(
               await sql.unsafe(statement);
             }
             await assertConcurrentIndexesValid(sql, migrationContent);
+            await assertHoldsNoTransactionMigrationLock(sql);
             await recordMigrationHistoryEntry(
               sql,
               qualifiedTable,

@@ -7,6 +7,7 @@ import {
   MIGRATION_NO_TRANSACTION_MARKER,
   NO_TRANSACTION_MIGRATION_LOCK_KEY,
   acquireNoTransactionMigrationLock,
+  assertHoldsNoTransactionMigrationLock,
   applyPendingMigrations,
   assertConcurrentIndexesValid,
   inspectMigrations,
@@ -155,7 +156,10 @@ d("wakeup storm index migration (0222)", () => {
     const waiter = postgres(dbh.connectionString, { max: 1, onnotice: () => {} });
     cleanups.push(async () => { await holder.end(); await waiter.end(); });
 
+    await expect(assertHoldsNoTransactionMigrationLock(holder)).rejects.toThrow(/Lost/);
     await acquireNoTransactionMigrationLock(holder);
+    await expect(assertHoldsNoTransactionMigrationLock(holder)).resolves.toBeUndefined();
+    await expect(assertHoldsNoTransactionMigrationLock(waiter)).rejects.toThrow(/Lost/);
     // A second migrator cannot take it while the first holds it.
     await expect(acquireNoTransactionMigrationLock(waiter, { timeoutMs: 300, pollMs: 50 })).rejects.toThrow(/Timed out/);
     // A migrator that finds the lock held does not journal: applyPendingMigrations waits.

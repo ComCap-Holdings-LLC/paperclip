@@ -242,12 +242,20 @@ describeEmbeddedPostgres("wakeup storm guards", () => {
       await recordSkippedWakeup(db, { ...base, payload: { _paperclipWakeContext: { issueId: taskB } } });
       await recordSkippedWakeup(db, { ...base, payload: { taskId: taskA }, requestedByActorType: "user" });
       expect(await wakeRows(agentId)).toHaveLength(5);
+      // Wake-context taskId is part of the key too (the watchdog trigger reads it as an issue id).
+      await recordSkippedWakeup(db, { ...base, payload: { _paperclipWakeContext: { taskId: taskA } } });
+      await recordSkippedWakeup(db, { ...base, payload: { _paperclipWakeContext: { taskId: taskB } } });
+      expect(await wakeRows(agentId)).toHaveLength(7);
+      expect(
+        await recordSkippedWakeup(db, { ...base, payload: { _paperclipWakeContext: { taskId: taskB } } }),
+      ).toBe("coalesced");
+      expect(await wakeRows(agentId)).toHaveLength(7);
 
       expect(await recordSkippedWakeup(db, { ...base, payload: { taskId: taskA } })).toBe("coalesced");
       expect(
         await recordSkippedWakeup(db, { ...base, payload: { _paperclipWakeContext: { issueId: taskB } } }),
       ).toBe("coalesced");
-      expect(await wakeRows(agentId)).toHaveLength(5);
+      expect(await wakeRows(agentId)).toHaveLength(7);
     });
   });
 

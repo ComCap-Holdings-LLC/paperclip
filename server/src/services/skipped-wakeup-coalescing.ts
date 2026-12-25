@@ -7,7 +7,7 @@ import { agentWakeupRequests } from "@paperclipai/db";
  * configured that way. Writing one `skipped` row per wake for them produced
  * ~42M rows on paperclip-eu (Dec 2026). A repeat skip with the same key
  * (agent, reason, source, trigger detail, requesting actor type and the
- * payload's issueId / taskId / _paperclipWakeContext.issueId) bumps
+ * payload's issueId / taskId / _paperclipWakeContext.issueId / _paperclipWakeContext.taskId) bumps
  * `coalesced_count` on a row created inside the window instead of inserting.
  * `created_at` keeps the first skip and `requested_at` / `finished_at` move to
  * the latest, so wake diagnostics (ordered by requested_at) stay current.
@@ -44,6 +44,7 @@ export async function recordSkippedWakeup(
     const issueId = readString(payload, "issueId");
     const taskId = readString(payload, "taskId");
     const wakeContextIssueId = readString(payload?._paperclipWakeContext, "issueId");
+    const wakeContextTaskId = readString(payload?._paperclipWakeContext, "taskId");
     // Plain equality on issueId when present so the lookup can use
     // (company_id, payload->>'issueId'); otherwise (company_id, agent_id, status).
     const issueMatch = issueId !== null
@@ -62,6 +63,7 @@ export async function recordSkippedWakeup(
           issueMatch,
           sql`${agentWakeupRequests.payload} ->> 'taskId' is not distinct from ${taskId}::text`,
           sql`${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId' is not distinct from ${wakeContextIssueId}::text`,
+          sql`${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId' is not distinct from ${wakeContextTaskId}::text`,
           sql`${agentWakeupRequests.triggerDetail} is not distinct from ${values.triggerDetail ?? null}::text`,
           sql`${agentWakeupRequests.requestedByActorType} is not distinct from ${values.requestedByActorType ?? null}::text`,
           gte(agentWakeupRequests.createdAt, windowStart),

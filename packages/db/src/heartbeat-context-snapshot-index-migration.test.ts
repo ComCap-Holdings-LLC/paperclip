@@ -56,7 +56,14 @@ d("heartbeat context_snapshot expression index migration", () => {
       "EXPLAIN SELECT id FROM agent_wakeup_requests WHERE company_id = '00000000-0000-0000-0000-000000000001' AND status = 'deferred_issue_execution' AND payload ->> 'issueId' = 'x' LIMIT 1",
     );
     const wakeText = wakePlan.map((r) => Object.values(r)[0]).join("\n");
-    expect(wakeText).toContain("agent_wakeup_requests_company_payload_issue_idx");
+    // On an empty table the partial live-status index (0222) can win for a
+    // live status; either index avoids the seq scan.
+    expect(wakeText).toMatch(/agent_wakeup_requests_company_(payload_issue|live_status)_idx/);
+    const wakeIssuePlan = await sql.unsafe(
+      "EXPLAIN SELECT id FROM agent_wakeup_requests WHERE company_id = '00000000-0000-0000-0000-000000000001' AND payload ->> 'issueId' = 'x' LIMIT 1",
+    );
+    const wakeIssueText = wakeIssuePlan.map((r) => Object.values(r)[0]).join("\n");
+    expect(wakeIssueText).toContain("agent_wakeup_requests_company_payload_issue_idx");
 
     // Idempotency: re-running the migration statements against an already
     // migrated database must be a no-op, not an error.

@@ -52,6 +52,7 @@ import {
   findExistingIssueBlockersResolvedWakeForAnyKey,
 } from "../issue-dependency-wakeups.js";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
+import { sharedAutomaticDispatchGate, type AutomaticDispatchGate } from "./automatic-dispatch-gate.js";
 import { getRunLogStore } from "../run-log-store.js";
 import {
   DEFAULT_MAX_SUCCESSFUL_RUN_HANDOFF_ATTEMPTS,
@@ -762,7 +763,11 @@ function buildLivenessOriginalIssueComment(finding: IssueLivenessFinding, escala
   ].join("\n");
 }
 
-export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup }) {
+export function recoveryService(
+  db: Db,
+  deps: { enqueueWakeup: RecoveryWakeup; dispatchGate?: AutomaticDispatchGate },
+) {
+  const dispatchGate = deps.dispatchGate ?? sharedAutomaticDispatchGate;
   const issuesSvc = issueService(db);
   const recoveryActionsSvc = issueRecoveryActionService(db);
   const treeControlSvc = issueTreeControlService(db);
@@ -1121,6 +1126,26 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     return Boolean(comment || attachment);
   }
 
+  /**
+   * Gate for the stranded-issue dispatcher. Returns false when the agent
+   * cannot or would not run this wake (not invokable, every wake skipped by
+   * its heartbeat config, or in error and inside its backoff window). The
+   * caller then builds no wakeup, so nothing is written for it.
+   */
+  async function gatedAutomaticWake<T>(agentId: string, enqueue: () => Promise<T | null>): Promise<T | null> {
+    const agent = await getAgent(agentId);
+    const invokable = agent ? await isAgentInvokable(agent) : false;
+    const decision = dispatchGate.evaluate(agent, invokable);
+    if (!decision.dispatch) {
+      logger.debug({ agentId, reason: decision.reason, retryAt: decision.retryAt }, "automatic issue dispatch gated");
+      return null;
+    }
+    const queued = await enqueue();
+    // Only a wake that was actually queued consumes an error agent's backoff.
+    if (queued) dispatchGate.recordDispatched(agent);
+    return queued;
+  }
+
   async function enqueueStrandedIssueRecovery(input: {
     issueId: string;
     agentId: string;
@@ -1130,7 +1155,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     retryOfRunId?: string | null;
     extraContext?: Record<string, unknown>;
   }) {
-    const queued = await deps.enqueueWakeup(input.agentId, {
+    const queued = await gatedAutomaticWake(input.agentId, () => deps.enqueueWakeup(input.agentId, {
       source: "automation",
       triggerDetail: "system",
       reason: input.reason,
@@ -1150,7 +1175,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
         ...(input.retryOfRunId ? { retryOfRunId: input.retryOfRunId } : {}),
         ...(input.extraContext ?? {}),
       }, "normal_model"),
-    });
+    }));
 
     if (queued && input.retryOfRunId) {
       return db
@@ -1168,7 +1193,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
   }
 
   async function enqueueInitialAssignedTodoDispatch(issue: typeof issues.$inferSelect, agentId: string) {
-    return deps.enqueueWakeup(agentId, {
+    return gatedAutomaticWake(agentId, () => deps.enqueueWakeup(agentId, {
       source: "assignment",
       triggerDetail: "system",
       reason: "issue_assigned",
@@ -1184,7 +1209,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
         wakeReason: "issue_assigned",
         source: "issue.assigned_todo_liveness_dispatch",
       }, "normal_model"),
-    });
+    }));
   }
 
   async function isInvocationBudgetBlocked(issue: typeof issues.$inferSelect, agentId: string) {

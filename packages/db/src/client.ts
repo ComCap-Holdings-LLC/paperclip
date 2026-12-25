@@ -11,7 +11,10 @@ const DRIZZLE_MIGRATIONS_TABLE = "__drizzle_migrations";
 const MIGRATIONS_JOURNAL_JSON = fileURLToPath(new URL("./migrations/meta/_journal.json", import.meta.url));
 
 function createUtilitySql(url: string) {
-  return postgres(url, { max: 1, onnotice: () => {} });
+  // max_lifetime/idle_timeout off: migrations hold session state (the
+  // no-transaction migration advisory lock) across a long CONCURRENTLY build,
+  // so the single connection must not be rotated mid-run.
+  return postgres(url, { max: 1, max_lifetime: null, idle_timeout: 0, onnotice: () => {} });
 }
 
 function isSafeIdentifier(value: string): boolean {
@@ -25,6 +28,154 @@ function quoteIdentifier(value: string): string {
 
 function quoteLiteral(value: string): string {
   return `'${value.replaceAll("'", "''")}'`;
+}
+
+/**
+ * A migration file whose first non-empty line is this marker runs outside a
+ * transaction, one statement at a time. Use it only for statements Postgres
+ * refuses inside a transaction block (`CREATE INDEX CONCURRENTLY`). Every
+ * statement in such a file must be idempotent (`IF NOT EXISTS`), because a
+ * crash between two statements leaves the earlier ones applied and the
+ * migration unrecorded, and the next start re-runs the whole file.
+ */
+export const MIGRATION_NO_TRANSACTION_MARKER = "-- paperclip:migration-no-transaction";
+
+export function migrationRequiresNoTransaction(content: string): boolean {
+  const firstLine = content
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  return firstLine === MIGRATION_NO_TRANSACTION_MARKER;
+}
+
+const CONCURRENT_INDEX_NAME_PATTERN =
+  /\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+IF\s+NOT\s+EXISTS\s+(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))/i;
+
+/**
+ * A failed or interrupted `CREATE INDEX CONCURRENTLY` leaves an INVALID index
+ * behind. `IF NOT EXISTS` would then skip it forever, so drop an invalid index
+ * of the same name before the build is retried. An index that another backend
+ * is still building is also INVALID; it is left alone (the CREATE below then
+ * no-ops on it) so two concurrent migrators do not undo each other's build.
+ */
+async function dropInvalidIndexBeforeConcurrentBuild(sql: SqlExecutor, statement: string): Promise<void> {
+  const match = CONCURRENT_INDEX_NAME_PATTERN.exec(statement);
+  const indexName = match?.[1] ?? match?.[2];
+  if (!indexName) return;
+  const rows = await sql.unsafe<{ invalid: boolean }[]>(
+    `SELECT NOT i.indisvalid AS invalid
+       FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       JOIN pg_index i ON i.indexrelid = c.oid
+      WHERE n.nspname = 'public' AND c.relname = ${quoteLiteral(indexName)}
+        AND NOT EXISTS (SELECT 1 FROM pg_stat_progress_create_index p WHERE p.index_relid = c.oid)`,
+  );
+  if (rows[0]?.invalid) {
+    await sql.unsafe(`DROP INDEX CONCURRENTLY IF EXISTS ${quoteIdentifier(indexName)}`);
+  }
+}
+
+/**
+ * After a no-transaction migration ran, every index it builds CONCURRENTLY must
+ * exist and be VALID before the migration is journaled. `IF NOT EXISTS` also
+ * succeeds on an index that another migrator is still building, or on one
+ * whose build failed in another backend; journaling then would record a
+ * missing index as applied. Wait for an in-progress build to finish and fail
+ * the migration (so the next start retries it) if the index is not valid.
+ */
+export async function assertConcurrentIndexesValid(
+  sql: SqlExecutor,
+  migrationContent: string,
+  opts: { timeoutMs?: number; pollMs?: number } = {},
+): Promise<void> {
+  const timeoutMs = opts.timeoutMs ?? 60 * 60 * 1000;
+  const pollMs = opts.pollMs ?? 2000;
+  for (const statement of splitMigrationStatements(migrationContent)) {
+    const match = CONCURRENT_INDEX_NAME_PATTERN.exec(statement);
+    const indexName = match?.[1] ?? match?.[2];
+    if (!indexName) continue;
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const rows = await sql.unsafe<{ valid: boolean; building: boolean }[]>(
+        `SELECT i.indisvalid AS valid,
+                EXISTS (SELECT 1 FROM pg_stat_progress_create_index p WHERE p.index_relid = c.oid) AS building
+           FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           JOIN pg_index i ON i.indexrelid = c.oid
+          WHERE n.nspname = 'public' AND c.relname = ${quoteLiteral(indexName)}`,
+      );
+      const row = rows[0];
+      if (row?.valid) break;
+      if (!row) throw new Error(`Concurrent index ${indexName} is missing after its migration ran`);
+      if (!row.building) throw new Error(`Concurrent index ${indexName} is INVALID after its migration ran; it will be rebuilt on the next start`);
+      if (Date.now() >= deadline) throw new Error(`Timed out waiting for another backend to finish building ${indexName}`);
+      await new Promise((resolve) => setTimeout(resolve, pollMs));
+    }
+  }
+}
+
+/** Advisory lock key that serializes no-transaction (CONCURRENTLY) migrations. */
+export const NO_TRANSACTION_MIGRATION_LOCK_KEY = 7_262_022_201;
+
+/**
+ * Takes the no-transaction migration lock on this session. It polls with
+ * pg_try_advisory_lock instead of blocking in pg_advisory_lock: a backend
+ * blocked inside a statement keeps a virtual transaction open, and the lock
+ * holder's CREATE INDEX CONCURRENTLY would wait on it (a deadlock the server
+ * resolves by aborting one side). Short polling statements never hold one.
+ */
+export async function acquireNoTransactionMigrationLock(
+  sql: SqlExecutor,
+  opts: { timeoutMs?: number; pollMs?: number } = {},
+): Promise<void> {
+  const timeoutMs = opts.timeoutMs ?? 2 * 60 * 60 * 1000;
+  const pollMs = opts.pollMs ?? 2000;
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const rows = await sql.unsafe<{ locked: boolean }[]>(
+      `SELECT pg_try_advisory_lock(${NO_TRANSACTION_MIGRATION_LOCK_KEY}) AS locked`,
+    );
+    if (rows[0]?.locked) return;
+    if (Date.now() >= deadline) throw new Error("Timed out waiting for another migrator's no-transaction migration");
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+  }
+}
+
+/**
+ * Fails if this session no longer holds the no-transaction migration lock
+ * (for example the connection was lost and silently re-opened), so a
+ * migration is never journaled outside the lock.
+ */
+export async function assertHoldsNoTransactionMigrationLock(sql: SqlExecutor): Promise<void> {
+  const rows = await sql.unsafe<{ held: boolean }[]>(
+    `SELECT EXISTS (
+       SELECT 1 FROM pg_locks
+        WHERE locktype = 'advisory' AND granted AND pid = pg_backend_pid()
+          AND ((classid::bigint << 32) | objid::bigint) = ${NO_TRANSACTION_MIGRATION_LOCK_KEY}
+     ) AS held`,
+  );
+  if (!rows[0]?.held) throw new Error("Lost the no-transaction migration lock (session changed); not journaling");
+}
+
+async function journalHasNoTransactionMigrations(): Promise<boolean> {
+  for (const migrationFile of await listJournalMigrationFiles()) {
+    if (migrationRequiresNoTransaction(await readMigrationFileContent(migrationFile))) return true;
+  }
+  return false;
+}
+
+/**
+ * Bootstraps an empty database. drizzle's migrator runs the whole chain in
+ * one transaction, which cannot hold a no-transaction migration, so once the
+ * journal has one the chain is applied file by file instead.
+ */
+async function migrateEmptyDatabase(url: string, sql: ReturnType<typeof postgres>): Promise<void> {
+  if (await journalHasNoTransactionMigrations()) {
+    await applyPendingMigrationsManually(url, await listJournalMigrationFiles());
+    return;
+  }
+  const db = drizzlePg(sql);
+  await migratePg(db, { migrationsFolder: MIGRATIONS_FOLDER });
 }
 
 function splitMigrationStatements(content: string): string[] {
@@ -259,13 +410,14 @@ async function migrationHistoryEntryExists(
   return rows.length > 0;
 }
 
-async function recordMigrationHistoryEntry(
+export async function recordMigrationHistoryEntry(
   sql: SqlExecutor,
   qualifiedTable: string,
   columnNames: Set<string>,
   migrationFile: string,
   hash: string,
   folderMillis: number,
+  opts: { requireAdvisoryLockKey?: number } = {},
 ): Promise<void> {
   const insertColumns: string[] = [];
   const insertValues: string[] = [];
@@ -288,6 +440,26 @@ async function recordMigrationHistoryEntry(
   }
 
   if (insertColumns.length === 0) return;
+
+  if (opts.requireAdvisoryLockKey !== undefined) {
+    // Lock ownership is a condition of the INSERT itself: if the session was
+    // lost and the driver reconnected, this backend no longer holds the lock,
+    // no row is inserted and the migration fails instead of being journaled.
+    const inserted = await sql.unsafe<{ ok: number }[]>(
+      `INSERT INTO ${qualifiedTable} (${insertColumns.join(", ")})
+       SELECT ${insertValues.join(", ")}
+        WHERE EXISTS (
+          SELECT 1 FROM pg_locks
+           WHERE locktype = 'advisory' AND granted AND pid = pg_backend_pid()
+             AND ((classid::bigint << 32) | objid::bigint) = ${Math.trunc(opts.requireAdvisoryLockKey)}
+        )
+       RETURNING 1 AS ok`,
+    );
+    if (inserted.length !== 1) {
+      throw new Error("Lost the no-transaction migration lock before journaling; migration not recorded");
+    }
+    return;
+  }
 
   await sql.unsafe(
     `INSERT INTO ${qualifiedTable} (${insertColumns.join(", ")}) VALUES (${insertValues.join(", ")})`,
@@ -322,6 +494,44 @@ async function applyPendingMigrationsManually(
         hash,
       );
       if (existingEntry) continue;
+
+      if (migrationRequiresNoTransaction(migrationContent)) {
+        // Serialize no-transaction migrations across migrators (several
+        // server processes can start at once): inspection, the INVALID-index
+        // cleanup, the CONCURRENTLY builds, validation and journaling all run
+        // under one session-level advisory lock, so a stale DROP from a second
+        // migrator can never remove an index the first one already validated.
+        await acquireNoTransactionMigrationLock(sql);
+        try {
+          const appliedMeanwhile = await migrationHistoryEntryExists(
+            sql,
+            qualifiedTable,
+            columnNames,
+            migrationFile,
+            hash,
+          );
+          if (!appliedMeanwhile) {
+            for (const statement of splitMigrationStatements(migrationContent)) {
+              await dropInvalidIndexBeforeConcurrentBuild(sql, statement);
+              await sql.unsafe(statement);
+            }
+            await assertConcurrentIndexesValid(sql, migrationContent);
+            await assertHoldsNoTransactionMigrationLock(sql);
+            await recordMigrationHistoryEntry(
+              sql,
+              qualifiedTable,
+              columnNames,
+              migrationFile,
+              hash,
+              folderMillisByFileName.get(migrationFile) ?? Date.now(),
+              { requireAdvisoryLockKey: NO_TRANSACTION_MIGRATION_LOCK_KEY },
+            );
+          }
+        } finally {
+          await sql.unsafe(`SELECT pg_advisory_unlock(${NO_TRANSACTION_MIGRATION_LOCK_KEY})`);
+        }
+        continue;
+      }
 
       await runInTransaction(sql, async () => {
         for (const statement of splitMigrationStatements(migrationContent)) {
@@ -728,8 +938,7 @@ export async function applyPendingMigrations(url: string): Promise<void> {
   if (initialState.reason === "no-migration-journal-empty-db") {
     const sql = createUtilitySql(url);
     try {
-      const db = drizzlePg(sql);
-      await migratePg(db, { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateEmptyDatabase(url, sql);
     } finally {
       await sql.end();
     }
@@ -809,8 +1018,7 @@ export async function migratePostgresIfEmpty(url: string): Promise<MigrationBoot
       return { migrated: false, reason: "not-empty-no-migration-journal", tableCount };
     }
 
-    const db = drizzlePg(sql);
-    await migratePg(db, { migrationsFolder: MIGRATIONS_FOLDER });
+    await migrateEmptyDatabase(url, sql);
 
     return { migrated: true, reason: "migrated-empty-db", tableCount: 0 };
   } finally {

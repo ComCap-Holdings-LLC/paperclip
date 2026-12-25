@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import postgres from "postgres";
 import {
   MIGRATION_NO_TRANSACTION_MARKER,
+  NO_TRANSACTION_MIGRATION_LOCK_KEY,
+  acquireNoTransactionMigrationLock,
   applyPendingMigrations,
   assertConcurrentIndexesValid,
   inspectMigrations,
@@ -145,5 +147,27 @@ d("wakeup storm index migration (0222)", () => {
     // A missing index: throws.
     await sql.unsafe('DROP INDEX "cost_events_company_issue_idx"');
     await expect(assertConcurrentIndexesValid(sql, content, { timeoutMs: 1000, pollMs: 50 })).rejects.toThrow(/missing/);
+  }, 240_000);
+  it("serializes no-transaction migrations behind a session advisory lock", async () => {
+    const dbh = await startEmbeddedPostgresTestDatabase("wakeup-storm-idx-lock-");
+    cleanups.push(() => dbh.cleanup());
+    const holder = postgres(dbh.connectionString, { max: 1, onnotice: () => {} });
+    const waiter = postgres(dbh.connectionString, { max: 1, onnotice: () => {} });
+    cleanups.push(async () => { await holder.end(); await waiter.end(); });
+
+    await acquireNoTransactionMigrationLock(holder);
+    // A second migrator cannot take it while the first holds it.
+    await expect(acquireNoTransactionMigrationLock(waiter, { timeoutMs: 300, pollMs: 50 })).rejects.toThrow(/Timed out/);
+    // A migrator that finds the lock held does not journal: applyPendingMigrations waits.
+    const hash = createHash("sha256").update(await readMigration(INDEX_MIGRATION)).digest("hex");
+    await holder`DELETE FROM drizzle.__drizzle_migrations WHERE hash = ${hash}`;
+    let applied = false;
+    const run = applyPendingMigrations(dbh.connectionString).then(() => { applied = true; });
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    expect(applied).toBe(false);
+    await holder.unsafe(`SELECT pg_advisory_unlock(${NO_TRANSACTION_MIGRATION_LOCK_KEY})`);
+    await run;
+    expect(applied).toBe(true);
+    expect((await inspectMigrations(dbh.connectionString)).status).toBe("upToDate");
   }, 240_000);
 });

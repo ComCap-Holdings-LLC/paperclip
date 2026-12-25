@@ -111,6 +111,33 @@ export async function assertConcurrentIndexesValid(
   }
 }
 
+/** Advisory lock key that serializes no-transaction (CONCURRENTLY) migrations. */
+export const NO_TRANSACTION_MIGRATION_LOCK_KEY = 7_262_022_201;
+
+/**
+ * Takes the no-transaction migration lock on this session. It polls with
+ * pg_try_advisory_lock instead of blocking in pg_advisory_lock: a backend
+ * blocked inside a statement keeps a virtual transaction open, and the lock
+ * holder's CREATE INDEX CONCURRENTLY would wait on it (a deadlock the server
+ * resolves by aborting one side). Short polling statements never hold one.
+ */
+export async function acquireNoTransactionMigrationLock(
+  sql: SqlExecutor,
+  opts: { timeoutMs?: number; pollMs?: number } = {},
+): Promise<void> {
+  const timeoutMs = opts.timeoutMs ?? 2 * 60 * 60 * 1000;
+  const pollMs = opts.pollMs ?? 2000;
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const rows = await sql.unsafe<{ locked: boolean }[]>(
+      `SELECT pg_try_advisory_lock(${NO_TRANSACTION_MIGRATION_LOCK_KEY}) AS locked`,
+    );
+    if (rows[0]?.locked) return;
+    if (Date.now() >= deadline) throw new Error("Timed out waiting for another migrator's no-transaction migration");
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+  }
+}
+
 async function journalHasNoTransactionMigrations(): Promise<boolean> {
   for (const migrationFile of await listJournalMigrationFiles()) {
     if (migrationRequiresNoTransaction(await readMigrationFileContent(migrationFile))) return true;
@@ -429,19 +456,38 @@ async function applyPendingMigrationsManually(
       if (existingEntry) continue;
 
       if (migrationRequiresNoTransaction(migrationContent)) {
-        for (const statement of splitMigrationStatements(migrationContent)) {
-          await dropInvalidIndexBeforeConcurrentBuild(sql, statement);
-          await sql.unsafe(statement);
+        // Serialize no-transaction migrations across migrators (several
+        // server processes can start at once): inspection, the INVALID-index
+        // cleanup, the CONCURRENTLY builds, validation and journaling all run
+        // under one session-level advisory lock, so a stale DROP from a second
+        // migrator can never remove an index the first one already validated.
+        await acquireNoTransactionMigrationLock(sql);
+        try {
+          const appliedMeanwhile = await migrationHistoryEntryExists(
+            sql,
+            qualifiedTable,
+            columnNames,
+            migrationFile,
+            hash,
+          );
+          if (!appliedMeanwhile) {
+            for (const statement of splitMigrationStatements(migrationContent)) {
+              await dropInvalidIndexBeforeConcurrentBuild(sql, statement);
+              await sql.unsafe(statement);
+            }
+            await assertConcurrentIndexesValid(sql, migrationContent);
+            await recordMigrationHistoryEntry(
+              sql,
+              qualifiedTable,
+              columnNames,
+              migrationFile,
+              hash,
+              folderMillisByFileName.get(migrationFile) ?? Date.now(),
+            );
+          }
+        } finally {
+          await sql.unsafe(`SELECT pg_advisory_unlock(${NO_TRANSACTION_MIGRATION_LOCK_KEY})`);
         }
-        await assertConcurrentIndexesValid(sql, migrationContent);
-        await recordMigrationHistoryEntry(
-          sql,
-          qualifiedTable,
-          columnNames,
-          migrationFile,
-          hash,
-          folderMillisByFileName.get(migrationFile) ?? Date.now(),
-        );
         continue;
       }
 

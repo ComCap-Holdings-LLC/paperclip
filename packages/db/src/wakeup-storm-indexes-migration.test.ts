@@ -8,6 +8,7 @@ import {
   NO_TRANSACTION_MIGRATION_LOCK_KEY,
   acquireNoTransactionMigrationLock,
   assertHoldsNoTransactionMigrationLock,
+  recordMigrationHistoryEntry,
   applyPendingMigrations,
   assertConcurrentIndexesValid,
   inspectMigrations,
@@ -173,5 +174,29 @@ d("wakeup storm index migration (0222)", () => {
     await run;
     expect(applied).toBe(true);
     expect((await inspectMigrations(dbh.connectionString)).status).toBe("upToDate");
+  }, 240_000);
+  it("journals a no-transaction migration only while this session holds the lock", async () => {
+    const dbh = await startEmbeddedPostgresTestDatabase("wakeup-storm-idx-journal-");
+    cleanups.push(() => dbh.cleanup());
+    const sql = postgres(dbh.connectionString, { max: 1, onnotice: () => {} });
+    cleanups.push(async () => { await sql.end(); });
+    const table = '"drizzle"."__drizzle_migrations"';
+    const cols = new Set(["hash", "created_at"]);
+    const count = async () => Number((await sql`SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations WHERE hash = 'lock-test'`)[0]?.n);
+
+    // Simulates a reconnect after the lock check: the new session holds no lock, so nothing is journaled.
+    await expect(
+      recordMigrationHistoryEntry(sql, table, cols, "lock-test.sql", "lock-test", Date.now(), {
+        requireAdvisoryLockKey: NO_TRANSACTION_MIGRATION_LOCK_KEY,
+      }),
+    ).rejects.toThrow(/Lost the no-transaction migration lock/);
+    expect(await count()).toBe(0);
+
+    await acquireNoTransactionMigrationLock(sql);
+    await recordMigrationHistoryEntry(sql, table, cols, "lock-test.sql", "lock-test", Date.now(), {
+      requireAdvisoryLockKey: NO_TRANSACTION_MIGRATION_LOCK_KEY,
+    });
+    expect(await count()).toBe(1);
+    await sql.unsafe(`SELECT pg_advisory_unlock(${NO_TRANSACTION_MIGRATION_LOCK_KEY})`);
   }, 240_000);
 });

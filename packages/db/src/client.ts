@@ -410,13 +410,14 @@ async function migrationHistoryEntryExists(
   return rows.length > 0;
 }
 
-async function recordMigrationHistoryEntry(
+export async function recordMigrationHistoryEntry(
   sql: SqlExecutor,
   qualifiedTable: string,
   columnNames: Set<string>,
   migrationFile: string,
   hash: string,
   folderMillis: number,
+  opts: { requireAdvisoryLockKey?: number } = {},
 ): Promise<void> {
   const insertColumns: string[] = [];
   const insertValues: string[] = [];
@@ -439,6 +440,26 @@ async function recordMigrationHistoryEntry(
   }
 
   if (insertColumns.length === 0) return;
+
+  if (opts.requireAdvisoryLockKey !== undefined) {
+    // Lock ownership is a condition of the INSERT itself: if the session was
+    // lost and the driver reconnected, this backend no longer holds the lock,
+    // no row is inserted and the migration fails instead of being journaled.
+    const inserted = await sql.unsafe<{ ok: number }[]>(
+      `INSERT INTO ${qualifiedTable} (${insertColumns.join(", ")})
+       SELECT ${insertValues.join(", ")}
+        WHERE EXISTS (
+          SELECT 1 FROM pg_locks
+           WHERE locktype = 'advisory' AND granted AND pid = pg_backend_pid()
+             AND ((classid::bigint << 32) | objid::bigint) = ${Math.trunc(opts.requireAdvisoryLockKey)}
+        )
+       RETURNING 1 AS ok`,
+    );
+    if (inserted.length !== 1) {
+      throw new Error("Lost the no-transaction migration lock before journaling; migration not recorded");
+    }
+    return;
+  }
 
   await sql.unsafe(
     `INSERT INTO ${qualifiedTable} (${insertColumns.join(", ")}) VALUES (${insertValues.join(", ")})`,
@@ -503,6 +524,7 @@ async function applyPendingMigrationsManually(
               migrationFile,
               hash,
               folderMillisByFileName.get(migrationFile) ?? Date.now(),
+              { requireAdvisoryLockKey: NO_TRANSACTION_MIGRATION_LOCK_KEY },
             );
           }
         } finally {
